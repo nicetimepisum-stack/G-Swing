@@ -56,14 +56,17 @@
     border: 1px solid var(--line); background: var(--panel); color: var(--fg); cursor: pointer;
   }
   .row button[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  .toggle { display: flex; gap: 6px; align-items: center; margin-left: auto; cursor: pointer; }
+  .toggle input { width: 18px; height: 18px; accent-color: var(--accent); }
   #status { margin: 0; font-size: 0.9rem; color: var(--muted); min-height: 1.4em; }
-  button:focus-visible, .pick:focus-within { outline: 3px solid var(--accent); outline-offset: 2px; }
+  progress { width: 100%; height: 10px; accent-color: var(--accent); }
+  button:focus-visible, .pick:focus-within, .toggle:focus-within { outline: 3px solid var(--accent); outline-offset: 2px; }
 </style>
 </head>
 <body>
 <main>
   <h1>スイング採点</h1>
-  <p class="lead">スイング動画を選ぶと、体の骨格の線が重なって表示されます。動画はスマホの外には送られません。</p>
+  <p class="lead">スイング動画を選ぶと、先に全コマを解析してから、体の骨格の線を重ねて表示します。動画はスマホの外には送られません。</p>
 
   <label class="pick">
     動画を選ぶ
@@ -71,6 +74,7 @@
   </label>
 
   <p id="status">準備中です。少し待ってください。</p>
+  <progress id="bar" value="0" max="100" hidden></progress>
 
   <div class="stage" id="stage" hidden>
     <video id="video" controls playsinline muted></video>
@@ -82,16 +86,147 @@
     <button type="button" data-speed="0.25" aria-pressed="false">0.25倍</button>
     <button type="button" data-speed="0.5" aria-pressed="false">0.5倍</button>
     <button type="button" data-speed="1" aria-pressed="true">1倍</button>
+    <label class="toggle"><input type="checkbox" id="useFix" checked> 補正を使う</label>
   </div>
 </main>
 
 <script type="module">
 const BUNDLE_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+
+// 解析の細かさ。1秒あたり最大30コマ、全体で最大900コマまで。
+const ANALYZE_FPS_MAX = 30;
+const MAX_FRAMES = 900;
+
 let PoseLandmarker = null;
 let FilesetResolver = null;
 
-const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
-const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+// ==== LOGIC START (補正の計算。画面には触らない部分) ====
+const VIS_MIN = 0.4;          // この自信度より低い点は「見失った」とみなす
+const HAMPEL_HALF = 3;        // 前後3コマを見て、飛んだ点を探す
+const HAMPEL_K = 3.5;         // 大きいほど、飛んだと判定しにくい
+const HAMPEL_MIN_DEV = 0.03;  // 画面の3%未満のズレは飛んだとは見なさない
+const SMOOTH_SIGMA = 1.0;     // なめらかさ(コマ数)。前後を見るので遅れは出ない
+const SMOOTH_RADIUS = 3;
+const LOW_CONF_ALPHA = 0.4;   // 補間した点の線の濃さ
+
+function median(arr) {
+  const a = arr.slice().sort((p, q) => p - q);
+  const m = a.length >> 1;
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+
+// raw: コマごとの配列。各コマは null か [{x, y, v}, ...](関節ごと)
+// 戻り値: コマごとの [{x, y, r}, ...]。r は 1=実測、LOW_CONF_ALPHA=補間
+function fixSeries(raw) {
+  const n = raw.length;
+  const first = raw.find((f) => f);
+  if (!first) return null;
+  const numL = first.length;
+
+  const gauss = [];
+  for (let d = -SMOOTH_RADIUS; d <= SMOOTH_RADIUS; d++) {
+    gauss.push(Math.exp(-(d * d) / (2 * SMOOTH_SIGMA * SMOOTH_SIGMA)));
+  }
+
+  const out = Array.from({ length: n }, () => new Array(numL));
+
+  for (let i = 0; i < numL; i++) {
+    const x = new Array(n).fill(0.5);
+    const y = new Array(n).fill(0.5);
+    const ok = new Array(n).fill(false);
+    for (let k = 0; k < n; k++) {
+      const f = raw[k];
+      if (f && f[i]) {
+        x[k] = f[i].x;
+        y[k] = f[i].y;
+        ok[k] = (f[i].v == null ? 1 : f[i].v) >= VIS_MIN;
+      }
+    }
+
+    // 1) 前後のコマと比べて、急に飛んだ点を「見失った」ことにする
+    const ok2 = ok.slice();
+    for (let k = 0; k < n; k++) {
+      if (!ok[k]) continue;
+      const xs = [];
+      const ys = [];
+      for (let j = Math.max(0, k - HAMPEL_HALF); j <= Math.min(n - 1, k + HAMPEL_HALF); j++) {
+        if (ok[j]) { xs.push(x[j]); ys.push(y[j]); }
+      }
+      if (xs.length < 3) continue;
+      const mx = median(xs);
+      const my = median(ys);
+      const madx = median(xs.map((v) => Math.abs(v - mx)));
+      const mady = median(ys.map((v) => Math.abs(v - my)));
+      const dev = Math.hypot(x[k] - mx, y[k] - my);
+      const limit = Math.max(HAMPEL_MIN_DEV, HAMPEL_K * 1.4826 * Math.hypot(madx, mady));
+      if (dev > limit) ok2[k] = false;
+    }
+
+    // 2) 見失ったコマを、前後の確かなコマからつないで埋める
+    const prevValid = new Array(n).fill(-1);
+    const nextValid = new Array(n).fill(-1);
+    let last = -1;
+    for (let k = 0; k < n; k++) { if (ok2[k]) last = k; prevValid[k] = last; }
+    last = -1;
+    for (let k = n - 1; k >= 0; k--) { if (ok2[k]) last = k; nextValid[k] = last; }
+
+    const fx = x.slice();
+    const fy = y.slice();
+    for (let k = 0; k < n; k++) {
+      if (ok2[k]) continue;
+      const p = prevValid[k];
+      const q = nextValid[k];
+      if (p >= 0 && q >= 0) {
+        const w = (k - p) / (q - p);
+        fx[k] = x[p] + (x[q] - x[p]) * w;
+        fy[k] = y[p] + (y[q] - y[p]) * w;
+      } else if (p >= 0) {
+        fx[k] = x[p]; fy[k] = y[p];
+      } else if (q >= 0) {
+        fx[k] = x[q]; fy[k] = y[q];
+      }
+    }
+
+    // 3) 前後のコマを混ぜて小さな震えを消す(遅れが出ないやり方)
+    for (let k = 0; k < n; k++) {
+      let sx = 0;
+      let sy = 0;
+      let sw = 0;
+      for (let d = -SMOOTH_RADIUS; d <= SMOOTH_RADIUS; d++) {
+        const j = k + d;
+        if (j < 0 || j >= n) continue;
+        const g = gauss[d + SMOOTH_RADIUS];
+        sx += fx[j] * g;
+        sy += fy[j] * g;
+        sw += g;
+      }
+      out[k][i] = { x: sx / sw, y: sy / sw, r: ok2[k] ? 1 : LOW_CONF_ALPHA };
+    }
+  }
+  return out;
+}
+
+// list: コマごとの骨格。t: 動画の時間(秒)。コマの間は線形に混ぜる。
+function poseAt(list, fps, t) {
+  if (!list || list.length === 0) return null;
+  const f = t * fps;
+  const i0 = Math.max(0, Math.min(list.length - 1, Math.floor(f)));
+  const i1 = Math.min(list.length - 1, i0 + 1);
+  const a = list[i0];
+  const b = list[i1];
+  if (!a && !b) return null;
+  if (!a) return b;
+  if (!b) return a;
+  const w = Math.max(0, Math.min(1, f - i0));
+  return a.map((p, i) => ({
+    x: p.x + (b[i].x - p.x) * w,
+    y: p.y + (b[i].y - p.y) * w,
+    r: Math.min(p.r == null ? 1 : p.r, b[i].r == null ? 1 : b[i].r),
+  }));
+}
+// ==== LOGIC END ====
 
 const $ = (id) => document.getElementById(id);
 const fileInput = $("file");
@@ -99,18 +234,21 @@ const video = $("video");
 const canvas = $("overlay");
 const ctx = canvas.getContext("2d");
 const statusEl = $("status");
+const bar = $("bar");
 const stage = $("stage");
 const speedRow = $("speedRow");
+const useFix = $("useFix");
 
 let landmarker = null;
-let lastResult = null;
-let running = false;
+let tsCounter = 0;      // 解析に渡す時刻(ミリ秒)。必ず増やし続ける
+let analysis = null;    // 解析が終わったら { fps, count, raw, fixed }
+let analysisId = 0;     // 新しい動画を選んだら古い解析をやめるための番号
+let readyShown = false;
+let loadTimer = null;
 
 function setStatus(text) { statusEl.textContent = text; }
-
-function describe(err) {
-  return err && err.message ? err.message : String(err);
-}
+function describe(err) { return err && err.message ? err.message : String(err); }
+const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
 
 async function loadModel() {
   const timer = setTimeout(() => {
@@ -147,83 +285,21 @@ window.addEventListener("unhandledrejection", (e) => {
   if (!landmarker) setStatus("エラーが出ました: " + describe(e.reason));
 });
 
-// ---- なめらか処理(One Euro Filter) ----
-// 止まっている部分の小さな震えは強く消し、速く動く部分は遅れずについていく。
-const SMOOTH_MIN_CUTOFF = 1.0; // 小さいほど、止まっているときの震えがよく消える
-const SMOOTH_BETA = 5.0;       // 大きいほど、速い動きに遅れずついていく
-const SMOOTH_D_CUTOFF = 1.0;
-
-class LowPass {
-  constructor() { this.y = null; }
-  filter(x, alpha) {
-    this.y = this.y === null ? x : alpha * x + (1 - alpha) * this.y;
-    return this.y;
-  }
-}
-
-function alphaOf(cutoff, dt) {
-  const tau = 1 / (2 * Math.PI * cutoff);
-  return 1 / (1 + tau / dt);
-}
-
-class OneEuro {
-  constructor(minCutoff, beta, dCutoff) {
-    this.minCutoff = minCutoff;
-    this.beta = beta;
-    this.dCutoff = dCutoff;
-    this.x = new LowPass();
-    this.dx = new LowPass();
-    this.prev = null;
-  }
-  filter(value, dt) {
-    const dValue = this.prev === null ? 0 : (value - this.prev) / dt;
-    this.prev = value;
-    const edx = this.dx.filter(dValue, alphaOf(this.dCutoff, dt));
-    const cutoff = this.minCutoff + this.beta * Math.abs(edx);
-    return this.x.filter(value, alphaOf(cutoff, dt));
-  }
-}
-
-class PoseSmoother {
-  constructor() { this.reset(); }
-  reset() { this.filters = null; this.lastT = null; this.lastOut = null; }
-  apply(raw, t) {
-    let dt = 1 / 30;
-    if (this.filters && this.lastT !== null) {
-      dt = t - this.lastT;
-      if (dt === 0 && this.lastOut) return this.lastOut; // 同じコマ
-      if (dt < 0 || dt > 0.5) { this.filters = null; dt = 1 / 30; } // シークしたらやり直し
-    }
-    dt = Math.max(dt, 1 / 120);
-    if (!this.filters || this.filters.length !== raw.length) {
-      this.filters = raw.map(() => [
-        new OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA, SMOOTH_D_CUTOFF),
-        new OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA, SMOOTH_D_CUTOFF),
-      ]);
-    }
-    this.lastT = t;
-    this.lastOut = raw.map((p, i) => ({
-      x: this.filters[i][0].filter(p.x, dt),
-      y: this.filters[i][1].filter(p.y, dt),
-    }));
-    return this.lastOut;
-  }
-}
-
-const smoother = new PoseSmoother();
-
-function drawPose(pts) {
+function drawPoints(pts) {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  if (!pts) return;
-  const w = canvas.width, h = canvas.height;
+  if (!pts || !PoseLandmarker) return;
+  const w = canvas.width;
+  const h = canvas.height;
   const lw = Math.max(3, w / 220);
 
   ctx.lineWidth = lw;
   ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--skeleton").trim() || "#ffd23f";
   ctx.lineCap = "round";
   for (const c of PoseLandmarker.POSE_CONNECTIONS) {
-    const a = pts[c.start], b = pts[c.end];
+    const a = pts[c.start];
+    const b = pts[c.end];
     if (!a || !b) continue;
+    ctx.globalAlpha = Math.min(a.r == null ? 1 : a.r, b.r == null ? 1 : b.r);
     ctx.beginPath();
     ctx.moveTo(a.x * w, a.y * h);
     ctx.lineTo(b.x * w, b.y * h);
@@ -231,46 +307,135 @@ function drawPose(pts) {
   }
   ctx.fillStyle = "#ffffff";
   for (const p of pts) {
+    ctx.globalAlpha = p.r == null ? 1 : p.r;
     ctx.beginPath();
     ctx.arc(p.x * w, p.y * h, lw * 0.9, 0, Math.PI * 2);
     ctx.fill();
   }
+  ctx.globalAlpha = 1;
 }
 
-function detectOnce() {
-  if (!landmarker || video.readyState < 2) return;
-  const result = landmarker.detectForVideo(video, performance.now());
-  const raw = result.landmarks && result.landmarks[0];
-  const pts = raw ? smoother.apply(raw, video.currentTime) : null;
-  lastResult = pts;
-  drawPose(pts);
+// 解析が終わったあとは、動画の時間に合わせて骨格を重ね続ける
+function renderLoop() {
+  requestAnimationFrame(renderLoop);
+  if (!analysis) return;
+  const list = (useFix.checked && analysis.fixed) ? analysis.fixed : analysis.raw;
+  drawPoints(poseAt(list, analysis.fps, video.currentTime));
 }
 
-function loop() {
-  if (!running) return;
-  detectOnce();
-  if (video.requestVideoFrameCallback) {
-    video.requestVideoFrameCallback(loop);
-  } else {
-    requestAnimationFrame(loop);
+function seekTo(t) {
+  return new Promise((resolve) => {
+    let finished = false;
+    let to = null;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      video.removeEventListener("seeked", onSeeked);
+      clearTimeout(to);
+      resolve();
+    };
+    const onSeeked = () => { requestAnimationFrame(() => requestAnimationFrame(finish)); };
+    to = setTimeout(finish, 3000);
+    if (Math.abs(video.currentTime - t) < 0.0001) {
+      requestAnimationFrame(finish);
+      return;
+    }
+    video.addEventListener("seeked", onSeeked);
+    video.currentTime = t;
+  });
+}
+
+function waitReady() {
+  return new Promise((resolve) => {
+    if (video.readyState >= 2) { resolve(); return; }
+    let to = null;
+    const done = () => {
+      video.removeEventListener("loadeddata", done);
+      video.removeEventListener("canplay", done);
+      clearTimeout(to);
+      resolve();
+    };
+    to = setTimeout(done, 2500);
+    video.addEventListener("loadeddata", done);
+    video.addEventListener("canplay", done);
+  });
+}
+
+async function startAnalysis() {
+  const id = ++analysisId;
+  analysis = null;
+  video.pause();
+  video.controls = false;
+  speedRow.hidden = true;
+
+  const dur = video.duration;
+  if (!isFinite(dur) || dur <= 0) {
+    setStatus("動画の長さが読み取れませんでした。別の動画で試してください。");
+    video.controls = true;
+    return;
   }
+  await waitReady();
+
+  const fps = Math.min(ANALYZE_FPS_MAX, MAX_FRAMES / dur);
+  const count = Math.max(1, Math.floor(dur * fps));
+  const raw = new Array(count).fill(null);
+
+  bar.max = count;
+  bar.value = 0;
+  bar.hidden = false;
+
+  for (let k = 0; k < count; k++) {
+    if (id !== analysisId) return;
+    const t = Math.min(Math.max(0, dur - 0.01), k / fps + 0.0005);
+    await seekTo(t);
+    if (id !== analysisId) return;
+    tsCounter += 40;
+    try {
+      const res = landmarker.detectForVideo(video, tsCounter);
+      const lm = res.landmarks && res.landmarks[0];
+      raw[k] = lm
+        ? lm.map((p) => {
+            const v = p.visibility == null ? 1 : p.visibility;
+            return { x: p.x, y: p.y, v, r: v >= VIS_MIN ? 1 : LOW_CONF_ALPHA };
+          })
+        : null;
+    } catch (err) {
+      console.error(err);
+      raw[k] = null;
+    }
+    drawPoints(raw[k]);
+    bar.value = k + 1;
+    setStatus("解析中です。" + (k + 1) + " / " + count + " コマ。このまま少し待ってください。");
+  }
+
+  if (id !== analysisId) return;
+
+  const missing = raw.filter((f) => !f).length;
+  if (missing === count) {
+    bar.hidden = true;
+    video.controls = true;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    setStatus("体を見つけられませんでした。全身が映っている動画で試してください。");
+    return;
+  }
+
+  let fixed = null;
+  try {
+    fixed = fixSeries(raw);
+  } catch (err) {
+    console.error(err);
+  }
+
+  analysis = { fps, count, raw, fixed };
+  bar.hidden = true;
+  video.controls = true;
+  speedRow.hidden = false;
+  await seekTo(0);
+  setStatus(
+    "解析できました。再生してみてください。" +
+    (missing > 0 ? "(体が見つからなかったコマ: " + missing + " / " + count + ")" : "")
+  );
 }
-
-function startLoop() {
-  if (running) return;
-  running = true;
-  loop();
-}
-
-function stopLoop() { running = false; }
-
-video.addEventListener("play", startLoop);
-video.addEventListener("pause", () => { stopLoop(); detectOnce(); });
-video.addEventListener("ended", stopLoop);
-video.addEventListener("seeked", () => { if (!running) detectOnce(); });
-
-let readyShown = false;
-let loadTimer = null;
 
 function showStage() {
   if (readyShown || !video.videoWidth) return;
@@ -279,12 +444,10 @@ function showStage() {
   canvas.width = video.videoWidth;
   canvas.height = video.videoHeight;
   stage.hidden = false;
-  speedRow.hidden = false;
-  setStatus("再生すると骨格が表示されます。バーを動かして好きな場所で止めることもできます。");
-  try { video.currentTime = 0.001; } catch (e) { /* 無視 */ }
+  startAnalysis();
 }
 
-// iPhoneのSafariは loadeddata が来ないことがあるので、複数の合図で画面を出す
+// iPhoneのSafariは loadeddata が来ないことがあるので、複数の合図で始める
 video.addEventListener("loadedmetadata", showStage);
 video.addEventListener("loadeddata", showStage);
 video.addEventListener("canplay", showStage);
@@ -302,14 +465,15 @@ fileInput.addEventListener("change", () => {
     setStatus("まだ準備中です。少し待ってからもう一度選んでください。");
     return;
   }
-  stopLoop();
-  smoother.reset();
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  if (video.src) URL.revokeObjectURL(video.src);
+  analysisId++;
+  analysis = null;
   readyShown = false;
   clearTimeout(loadTimer);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
   stage.hidden = true;
   speedRow.hidden = true;
+  bar.hidden = true;
+  if (video.src) URL.revokeObjectURL(video.src);
   video.preload = "auto";
   video.src = URL.createObjectURL(file);
   video.load();
@@ -330,6 +494,7 @@ speedRow.addEventListener("click", (e) => {
   }
 });
 
+renderLoop();
 loadModel();
 </script>
 </body>
