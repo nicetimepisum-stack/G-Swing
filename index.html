@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>スイング採点</title>
+<style>
+  :root {
+    --bg: #f3f5f2;
+    --fg: #1d2a22;
+    --muted: #5d6b62;
+    --panel: #ffffff;
+    --line: #d5dcd6;
+    --accent: #1f7a4d;
+    --accent-fg: #ffffff;
+    --skeleton: #ffd23f;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121a15;
+      --fg: #e6efe8;
+      --muted: #9aa99f;
+      --panel: #1b261f;
+      --line: #2c3b32;
+      --accent: #46c284;
+      --accent-fg: #0b1510;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif;
+    line-height: 1.6;
+    padding: 20px max(16px, env(safe-area-inset-right)) 40px max(16px, env(safe-area-inset-left));
+  }
+  main { max-width: 640px; margin: 0 auto; display: grid; gap: 16px; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  p.lead { margin: 0; color: var(--muted); font-size: 0.95rem; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .pick {
+    display: block; text-align: center; padding: 14px;
+    background: var(--accent); color: var(--accent-fg);
+    border-radius: 10px; font-weight: 700; cursor: pointer;
+  }
+  .pick input { display: none; }
+  .stage { position: relative; background: #000; border-radius: 10px; overflow: hidden; }
+  .stage video { display: block; width: 100%; height: auto; }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .row button {
+    font: inherit; padding: 8px 14px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--fg); cursor: pointer;
+  }
+  .row button[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  #status { margin: 0; font-size: 0.9rem; color: var(--muted); min-height: 1.4em; }
+  button:focus-visible, .pick:focus-within { outline: 3px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>スイング採点</h1>
+  <p class="lead">スイング動画を選ぶと、体の骨格の線が重なって表示されます。動画はスマホの外には送られません。</p>
+
+  <label class="pick">
+    動画を選ぶ
+    <input id="file" type="file" accept="video/*">
+  </label>
+
+  <p id="status">準備中です。少し待ってください。</p>
+
+  <div class="stage" id="stage" hidden>
+    <video id="video" controls playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div class="panel row" id="speedRow" hidden>
+    <span>再生速度</span>
+    <button type="button" data-speed="0.25" aria-pressed="false">0.25倍</button>
+    <button type="button" data-speed="0.5" aria-pressed="false">0.5倍</button>
+    <button type="button" data-speed="1" aria-pressed="true">1倍</button>
+  </div>
+</main>
+
+<script type="module">
+const BUNDLE_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+let PoseLandmarker = null;
+let FilesetResolver = null;
+
+const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+
+const $ = (id) => document.getElementById(id);
+const fileInput = $("file");
+const video = $("video");
+const canvas = $("overlay");
+const ctx = canvas.getContext("2d");
+const statusEl = $("status");
+const stage = $("stage");
+const speedRow = $("speedRow");
+
+let landmarker = null;
+let lastResult = null;
+let running = false;
+
+function setStatus(text) { statusEl.textContent = text; }
+
+function describe(err) {
+  return err && err.message ? err.message : String(err);
+}
+
+async function loadModel() {
+  const timer = setTimeout(() => {
+    if (!landmarker) {
+      setStatus("読み込みに時間がかかっています。Claudeアプリの中ではなく、公開したURLをSafariやChromeで開いているか確認してください。");
+    }
+  }, 20000);
+  try {
+    setStatus("部品を読み込んでいます(1/3)");
+    const mod = await import(BUNDLE_URL);
+    PoseLandmarker = mod.PoseLandmarker;
+    FilesetResolver = mod.FilesetResolver;
+    setStatus("骨格を読み取る準備をしています(2/3)");
+    const vision = await FilesetResolver.forVisionTasks(WASM_URL);
+    setStatus("モデルを読み込んでいます(3/3)");
+    landmarker = await PoseLandmarker.createFromOptions(vision, {
+      baseOptions: { modelAssetPath: MODEL_URL },
+      runningMode: "VIDEO",
+      numPoses: 1,
+    });
+    setStatus("準備できました。動画を選んでください。");
+  } catch (err) {
+    console.error(err);
+    setStatus("読み込みに失敗しました。通信状況を確認して開き直してください。内容: " + describe(err));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+window.addEventListener("error", (e) => {
+  if (!landmarker) setStatus("エラーが出ました: " + (e.message || "原因不明"));
+});
+window.addEventListener("unhandledrejection", (e) => {
+  if (!landmarker) setStatus("エラーが出ました: " + describe(e.reason));
+});
+
+function drawPose(result) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!result || !result.landmarks || !result.landmarks[0]) return;
+  const pts = result.landmarks[0];
+  const w = canvas.width, h = canvas.height;
+  const lw = Math.max(3, w / 220);
+
+  ctx.lineWidth = lw;
+  ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--skeleton").trim() || "#ffd23f";
+  ctx.lineCap = "round";
+  for (const c of PoseLandmarker.POSE_CONNECTIONS) {
+    const a = pts[c.start], b = pts[c.end];
+    if (!a || !b) continue;
+    ctx.beginPath();
+    ctx.moveTo(a.x * w, a.y * h);
+    ctx.lineTo(b.x * w, b.y * h);
+    ctx.stroke();
+  }
+  ctx.fillStyle = "#ffffff";
+  for (const p of pts) {
+    ctx.beginPath();
+    ctx.arc(p.x * w, p.y * h, lw * 0.9, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function detectOnce() {
+  if (!landmarker || video.readyState < 2) return;
+  const result = landmarker.detectForVideo(video, performance.now());
+  lastResult = result;
+  drawPose(result);
+}
+
+function loop() {
+  if (!running) return;
+  detectOnce();
+  if (video.requestVideoFrameCallback) {
+    video.requestVideoFrameCallback(loop);
+  } else {
+    requestAnimationFrame(loop);
+  }
+}
+
+function startLoop() {
+  if (running) return;
+  running = true;
+  loop();
+}
+
+function stopLoop() { running = false; }
+
+video.addEventListener("play", startLoop);
+video.addEventListener("pause", () => { stopLoop(); detectOnce(); });
+video.addEventListener("ended", stopLoop);
+video.addEventListener("seeked", () => { if (!running) detectOnce(); });
+
+video.addEventListener("loadeddata", () => {
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  stage.hidden = false;
+  speedRow.hidden = false;
+  video.currentTime = 0;
+  setStatus("再生すると骨格が表示されます。バーを動かして好きな場所で止めることもできます。");
+  detectOnce();
+});
+
+fileInput.addEventListener("change", () => {
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) return;
+  if (!landmarker) {
+    setStatus("まだ準備中です。少し待ってからもう一度選んでください。");
+    return;
+  }
+  stopLoop();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (video.src) URL.revokeObjectURL(video.src);
+  video.src = URL.createObjectURL(file);
+  setStatus("動画を読み込んでいます。");
+});
+
+speedRow.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-speed]");
+  if (!btn) return;
+  video.playbackRate = Number(btn.dataset.speed);
+  for (const b of speedRow.querySelectorAll("button")) {
+    b.setAttribute("aria-pressed", String(b === btn));
+  }
+});
+
+loadModel();
+</script>
+</body>
+</html>
