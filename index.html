@@ -203,14 +203,30 @@ video.addEventListener("pause", () => { stopLoop(); detectOnce(); });
 video.addEventListener("ended", stopLoop);
 video.addEventListener("seeked", () => { if (!running) detectOnce(); });
 
-video.addEventListener("loadeddata", () => {
+let readyShown = false;
+let loadTimer = null;
+
+function showStage() {
+  if (readyShown || !video.videoWidth) return;
+  readyShown = true;
+  clearTimeout(loadTimer);
   canvas.width = video.videoWidth;
   canvas.height = video.videoHeight;
   stage.hidden = false;
   speedRow.hidden = false;
-  video.currentTime = 0;
   setStatus("再生すると骨格が表示されます。バーを動かして好きな場所で止めることもできます。");
-  detectOnce();
+  try { video.currentTime = 0.001; } catch (e) { /* 無視 */ }
+}
+
+// iPhoneのSafariは loadeddata が来ないことがあるので、複数の合図で画面を出す
+video.addEventListener("loadedmetadata", showStage);
+video.addEventListener("loadeddata", showStage);
+video.addEventListener("canplay", showStage);
+
+video.addEventListener("error", () => {
+  clearTimeout(loadTimer);
+  const code = video.error ? video.error.code : "不明";
+  setStatus("この動画は読み込めませんでした(コード " + code + ")。別の動画で試してみてください。");
 });
 
 fileInput.addEventListener("change", () => {
@@ -223,8 +239,19 @@ fileInput.addEventListener("change", () => {
   stopLoop();
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (video.src) URL.revokeObjectURL(video.src);
+  readyShown = false;
+  clearTimeout(loadTimer);
+  stage.hidden = true;
+  speedRow.hidden = true;
+  video.preload = "auto";
   video.src = URL.createObjectURL(file);
+  video.load();
   setStatus("動画を読み込んでいます。");
+  loadTimer = setTimeout(() => {
+    if (!readyShown) {
+      setStatus("動画の読み込みに時間がかかっています。ファイルアプリに保存した動画を選び直すと動くことがあります。");
+    }
+  }, 10000);
 });
 
 speedRow.addEventListener("click", (e) => {
