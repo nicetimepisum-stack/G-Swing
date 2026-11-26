@@ -14,6 +14,7 @@
     --accent: #1f7a4d;
     --accent-fg: #ffffff;
     --skeleton: #ffd23f;
+    --head: #35d0ff;
     color-scheme: light;
   }
   @media (prefers-color-scheme: dark) {
@@ -51,7 +52,7 @@
   .stage video { display: block; width: 100%; height: auto; }
   .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .row button {
+  .row button, select {
     font: inherit; padding: 8px 14px; border-radius: 8px;
     border: 1px solid var(--line); background: var(--panel); color: var(--fg); cursor: pointer;
   }
@@ -60,13 +61,26 @@
   .toggle input { width: 18px; height: 18px; accent-color: var(--accent); }
   #status { margin: 0; font-size: 0.9rem; color: var(--muted); min-height: 1.4em; }
   progress { width: 100%; height: 10px; accent-color: var(--accent); }
-  button:focus-visible, .pick:focus-within, .toggle:focus-within { outline: 3px solid var(--accent); outline-offset: 2px; }
+  #headPanel { display: grid; gap: 6px; }
+  #headPanel p { margin: 0; }
+  .num { font-variant-numeric: tabular-nums; }
+  .note { font-size: 0.85rem; color: var(--muted); }
+  .swatch { display: inline-block; width: 0.9em; height: 0.9em; border-radius: 50%; border: 3px solid var(--head); vertical-align: -0.1em; }
+  button:focus-visible, select:focus-visible, .pick:focus-within, .toggle:focus-within { outline: 3px solid var(--accent); outline-offset: 2px; }
 </style>
 </head>
 <body>
 <main>
   <h1>スイング採点</h1>
-  <p class="lead">スイング動画を選ぶと、先に全コマを解析してから、体の骨格の線を重ねて表示します。動画はスマホの外には送られません。</p>
+  <p class="lead">スイング動画を選ぶと、先に全コマを解析し、補正してから骨格の線と頭の位置を重ねて表示します。動画はスマホの外には送られません。</p>
+
+  <div class="panel row">
+    <label for="quality">解析の細かさ</label>
+    <select id="quality">
+      <option value="30" selected>ふつう(1秒30コマ)</option>
+      <option value="60">細かい(1秒60コマ。時間は約2倍)</option>
+    </select>
+  </div>
 
   <label class="pick">
     動画を選ぶ
@@ -87,6 +101,17 @@
     <button type="button" data-speed="0.5" aria-pressed="false">0.5倍</button>
     <button type="button" data-speed="1" aria-pressed="true">1倍</button>
     <label class="toggle"><input type="checkbox" id="useFix" checked> 補正を使う</label>
+    <button type="button" id="redo">もう一度解析</button>
+  </div>
+
+  <div class="panel" id="headPanel" hidden>
+    <div class="row">
+      <strong>頭のブレ</strong>
+      <button type="button" id="setBase">いまの位置をアドレスにする</button>
+    </div>
+    <p class="num" id="headNow">-</p>
+    <p class="num" id="headMax">-</p>
+    <p class="note"><span class="swatch"></span> 水色の丸が頭、点線がアドレスの頭の位置です。数字は、胴(肩から腰まで)の長さを100%としたときのズレで、右・左は画面から見た向きです。アドレスは、はじめは動画の最初の0.5秒の位置にしています。</p>
   </div>
 </main>
 
@@ -95,117 +120,416 @@ const BUNDLE_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14
 const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 
-// 解析の細かさ。1秒あたり最大30コマ、全体で最大900コマまで。
-const ANALYZE_FPS_MAX = 30;
+// 解析は、動画が長くても最大900コマまで。
 const MAX_FRAMES = 900;
 
 let PoseLandmarker = null;
 let FilesetResolver = null;
 
 // ==== LOGIC START (補正の計算。画面には触らない部分) ====
-const VIS_MIN = 0.4;          // この自信度より低い点は「見失った」とみなす
-const HAMPEL_HALF = 3;        // 前後3コマを見て、飛んだ点を探す
-const HAMPEL_K = 3.5;         // 大きいほど、飛んだと判定しにくい
-const HAMPEL_MIN_DEV = 0.03;  // 画面の3%未満のズレは飛んだとは見なさない
-const SMOOTH_SIGMA = 1.0;     // なめらかさ(コマ数)。前後を見るので遅れは出ない
-const SMOOTH_RADIUS = 3;
-const LOW_CONF_ALPHA = 0.4;   // 補間した点の線の濃さ
+const VIS_MIN = 0.35;          // この自信度より低い点は「見失った」とみなす
+const LOW_CONF_ALPHA = 0.4;    // 補間した点の線の濃さ
+
+// 飛んだ点を見つける設定(長さは、画面の高さを1としたもの)
+const FIT_HALF = 3;            // 前後3コマを使って、そのコマの位置を予測する
+const OUT_K = 4;               // ふだんのブレの何倍ズレたら外れとするか
+const OUT_MIN_DEV = 0.012;     // 画面の高さの1.2%未満のズレは外れとしない
+const OUT_SPEED_TOL = 0.35;    // 速い動きのときは、1コマの移動量の35%まで余分に許す
+const MAX_ITER = 5;            // 外す→見直す、を最大5回くり返す
+
+// 骨の長さの上限(画面の中で見える長さは、本当の長さより長くならない)
+const BONE_PCT = 0.9;
+const BONE_FACTOR = 1.3;
+const BONES = [[11, 13], [13, 15], [12, 14], [14, 16], [23, 25], [25, 27], [24, 26], [26, 28], [11, 12], [23, 24], [11, 23], [12, 24]];
+
+// 見失ったコマを埋める・なめらかにする設定
+const GAP_LINEAR_OVER = 12;    // これより長く見失ったときは、なめらかな曲線ではなく直線でつなぐ
+const SMOOTH_SLOW = { half: 4, order: 2 }; // 止まっているとき: 前後4コマ(計9コマ)で強くならす
+const SMOOTH_FAST = { half: 2, order: 2 }; // 速いとき: 前後2コマ(計5コマ)で軽くならす
+const SPEED_SLOW = 0.006;      // 1コマの移動がこれ以下なら「止まっている」
+const SPEED_FAST = 0.03;       // 1コマの移動がこれ以上なら「速い」
+
+// 頭
+const FACE_IDX = [0, 2, 5, 7, 8]; // 鼻・両目・両耳
+const HEAD_IDX = 33;              // 頭の中心は、33番目の点として足す
+const HEAD_RADIUS_RATIO = 0.26;   // 丸の半径 = 胴の長さ × 0.26
+const NUM_JOINTS = 33;
 
 function median(arr) {
+  if (arr.length === 0) return 0;
   const a = arr.slice().sort((p, q) => p - q);
   const m = a.length >> 1;
   return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
 }
 
-// raw: コマごとの配列。各コマは null か [{x, y, v}, ...](関節ごと)
-// 戻り値: コマごとの [{x, y, r}, ...]。r は 1=実測、LOW_CONF_ALPHA=補間
-function fixSeries(raw) {
-  const n = raw.length;
-  const first = raw.find((f) => f);
-  if (!first) return null;
-  const numL = first.length;
+function percentile(arr, p) {
+  if (arr.length === 0) return 0;
+  const a = arr.slice().sort((x, y) => x - y);
+  const i = Math.min(a.length - 1, Math.max(0, Math.floor(p * (a.length - 1))));
+  return a[i];
+}
 
-  const gauss = [];
-  for (let d = -SMOOTH_RADIUS; d <= SMOOTH_RADIUS; d++) {
-    gauss.push(Math.exp(-(d * d) / (2 * SMOOTH_SIGMA * SMOOTH_SIGMA)));
+function solveLinear(A, b) {
+  const n = b.length;
+  const M = A.map((row, i) => row.concat([b[i]]));
+  for (let c = 0; c < n; c++) {
+    let piv = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+    if (Math.abs(M[piv][c]) < 1e-12) return null;
+    const tmp = M[c]; M[c] = M[piv]; M[piv] = tmp;
+    for (let r = c + 1; r < n; r++) {
+      const f = M[r][c] / M[c][c];
+      for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k];
+    }
   }
+  const x = new Array(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) {
+    let s = M[r][n];
+    for (let k = r + 1; k < n; k++) s -= M[r][k] * x[k];
+    x[r] = s / M[r][r];
+  }
+  return x;
+}
 
-  const out = Array.from({ length: n }, () => new Array(numL));
-
-  for (let i = 0; i < numL; i++) {
-    const x = new Array(n).fill(0.5);
-    const y = new Array(n).fill(0.5);
-    const ok = new Array(n).fill(false);
-    for (let k = 0; k < n; k++) {
-      const f = raw[k];
-      if (f && f[i]) {
-        x[k] = f[i].x;
-        y[k] = f[i].y;
-        ok[k] = (f[i].v == null ? 1 : f[i].v) >= VIS_MIN;
-      }
+// Savitzky-Golay(なめらかにしつつ、山や谷をつぶさない平均のとり方)の重み
+const sgCache = new Map();
+function sgWeights(half, order) {
+  const key = half + ":" + order;
+  if (sgCache.has(key)) return sgCache.get(key);
+  const size = 2 * half + 1;
+  let w;
+  if (order >= 2 * half) {
+    w = new Array(size).fill(0);
+    w[half] = 1;
+  } else {
+    const p = order + 1;
+    const A = Array.from({ length: p }, () => new Array(p).fill(0));
+    for (let j = -half; j <= half; j++) {
+      for (let a = 0; a < p; a++) for (let b = 0; b < p; b++) A[a][b] += Math.pow(j, a + b);
     }
-
-    // 1) 前後のコマと比べて、急に飛んだ点を「見失った」ことにする
-    const ok2 = ok.slice();
-    for (let k = 0; k < n; k++) {
-      if (!ok[k]) continue;
-      const xs = [];
-      const ys = [];
-      for (let j = Math.max(0, k - HAMPEL_HALF); j <= Math.min(n - 1, k + HAMPEL_HALF); j++) {
-        if (ok[j]) { xs.push(x[j]); ys.push(y[j]); }
-      }
-      if (xs.length < 3) continue;
-      const mx = median(xs);
-      const my = median(ys);
-      const madx = median(xs.map((v) => Math.abs(v - mx)));
-      const mady = median(ys.map((v) => Math.abs(v - my)));
-      const dev = Math.hypot(x[k] - mx, y[k] - my);
-      const limit = Math.max(HAMPEL_MIN_DEV, HAMPEL_K * 1.4826 * Math.hypot(madx, mady));
-      if (dev > limit) ok2[k] = false;
+    const e0 = new Array(p).fill(0);
+    e0[0] = 1;
+    const u = solveLinear(A, e0);
+    w = [];
+    for (let j = -half; j <= half; j++) {
+      let s = 0;
+      for (let m = 0; m < p; m++) s += u[m] * Math.pow(j, m);
+      w.push(s);
     }
+  }
+  sgCache.set(key, w);
+  return w;
+}
 
-    // 2) 見失ったコマを、前後の確かなコマからつないで埋める
-    const prevValid = new Array(n).fill(-1);
-    const nextValid = new Array(n).fill(-1);
-    let last = -1;
-    for (let k = 0; k < n; k++) { if (ok2[k]) last = k; prevValid[k] = last; }
-    last = -1;
-    for (let k = n - 1; k >= 0; k--) { if (ok2[k]) last = k; nextValid[k] = last; }
+function smoothAt(arr, k, half, order, n) {
+  const h = Math.min(half, k, n - 1 - k);
+  const w = sgWeights(h, order);
+  let s = 0;
+  for (let j = -h; j <= h; j++) s += w[j + h] * arr[k + j];
+  return s;
+}
 
-    const fx = x.slice();
-    const fy = y.slice();
-    for (let k = 0; k < n; k++) {
-      if (ok2[k]) continue;
-      const p = prevValid[k];
-      const q = nextValid[k];
-      if (p >= 0 && q >= 0) {
-        const w = (k - p) / (q - p);
-        fx[k] = x[p] + (x[q] - x[p]) * w;
-        fy[k] = y[p] + (y[q] - y[p]) * w;
-      } else if (p >= 0) {
-        fx[k] = x[p]; fy[k] = y[p];
-      } else if (q >= 0) {
-        fx[k] = x[q]; fy[k] = y[q];
-      }
+function det3(m) {
+  return (
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+    m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+    m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+  );
+}
+
+// k番目のコマを除いた前後のコマに2次の曲線を当てはめて、k番目の位置を予測する。
+// 山や谷(トップの切り返し)も曲線で表せるので、本物の動きは外れにならない。
+function predictAt(xs, ys, valid, k, n) {
+  let s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+  let tx0 = 0, tx1 = 0, tx2 = 0, ty0 = 0, ty1 = 0, ty2 = 0;
+  let before = 0, after = 0;
+  const lo = Math.max(0, k - FIT_HALF);
+  const hi = Math.min(n - 1, k + FIT_HALF);
+  for (let j = lo; j <= hi; j++) {
+    if (j === k || !valid[j]) continue;
+    const t = j - k;
+    const t2 = t * t;
+    s0 += 1; s1 += t; s2 += t2; s3 += t2 * t; s4 += t2 * t2;
+    tx0 += xs[j]; tx1 += t * xs[j]; tx2 += t2 * xs[j];
+    ty0 += ys[j]; ty1 += t * ys[j]; ty2 += t2 * ys[j];
+    if (t < 0) before++; else after++;
+  }
+  if (before < 2 || after < 2) return null;
+  const M = [[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]];
+  const d = det3(M);
+  if (Math.abs(d) < 1e-9) return null;
+  const solve = (T) => ({
+    a: det3([[T[0], s1, s2], [T[1], s2, s3], [T[2], s3, s4]]) / d,
+    b: det3([[s0, T[0], s2], [s1, T[1], s3], [s2, T[2], s4]]) / d,
+  });
+  const sx = solve([tx0, tx1, tx2]);
+  const sy = solve([ty0, ty1, ty2]);
+  return { x: sx.a, y: sy.a, speed: Math.hypot(sx.b, sy.b) };
+}
+
+// 1つの関節について、各コマが予測からどれだけズレているかを調べる
+function temporalPass(xs, ys, has, valid, n) {
+  const res = new Float64Array(n);
+  const spd = new Float64Array(n);
+  const hasPred = new Array(n).fill(false);
+  const all = [];
+  for (let k = 0; k < n; k++) {
+    if (!has[k]) continue;
+    const p = predictAt(xs, ys, valid, k, n);
+    if (!p) continue;
+    res[k] = Math.hypot(xs[k] - p.x, ys[k] - p.y);
+    spd[k] = p.speed;
+    hasPred[k] = true;
+    all.push(res[k]);
+  }
+  const sigma = median(all);
+  const thr = new Float64Array(n);
+  const bad = new Array(n).fill(false);
+  for (let k = 0; k < n; k++) {
+    if (!hasPred[k]) continue;
+    thr[k] = Math.max(OUT_MIN_DEV, OUT_K * sigma) + OUT_SPEED_TOL * spd[k];
+    bad[k] = res[k] > thr[k];
+  }
+  return { res, thr, bad, hasPred };
+}
+
+// 外れたコマを、前後の確かなコマからなめらかな曲線でつないで埋める
+function fillAxis(v, ok, n) {
+  const idx = [];
+  for (let k = 0; k < n; k++) if (ok[k]) idx.push(k);
+  const out = Float64Array.from(v);
+  if (idx.length === 0) return out;
+  for (let k = 0; k < idx[0]; k++) out[k] = v[idx[0]];
+  const lastI = idx[idx.length - 1];
+  for (let k = lastI + 1; k < n; k++) out[k] = v[lastI];
+  for (let g = 0; g < idx.length - 1; g++) {
+    const p = idx[g];
+    const q = idx[g + 1];
+    if (q - p <= 1) continue;
+    const dt = q - p;
+    const chord = (v[q] - v[p]) / dt;
+    let m0 = chord;
+    let m1 = chord;
+    if (g > 0) {
+      const p2 = idx[g - 1];
+      if (p - p2 <= 3) m0 = (v[p] - v[p2]) / (p - p2);
     }
-
-    // 3) 前後のコマを混ぜて小さな震えを消す(遅れが出ないやり方)
-    for (let k = 0; k < n; k++) {
-      let sx = 0;
-      let sy = 0;
-      let sw = 0;
-      for (let d = -SMOOTH_RADIUS; d <= SMOOTH_RADIUS; d++) {
-        const j = k + d;
-        if (j < 0 || j >= n) continue;
-        const g = gauss[d + SMOOTH_RADIUS];
-        sx += fx[j] * g;
-        sy += fy[j] * g;
-        sw += g;
+    if (g + 2 < idx.length) {
+      const q2 = idx[g + 2];
+      if (q2 - q <= 3) m1 = (v[q2] - v[q]) / (q2 - q);
+    }
+    for (let k = p + 1; k < q; k++) {
+      if (dt - 1 > GAP_LINEAR_OVER) {
+        out[k] = v[p] + chord * (k - p);
+        continue;
       }
-      out[k][i] = { x: sx / sw, y: sy / sw, r: ok2[k] ? 1 : LOW_CONF_ALPHA };
+      const s = (k - p) / dt;
+      const s2 = s * s;
+      const s3 = s2 * s;
+      out[k] =
+        (2 * s3 - 3 * s2 + 1) * v[p] +
+        (s3 - 2 * s2 + s) * dt * m0 +
+        (-2 * s3 + 3 * s2) * v[q] +
+        (s3 - s2) * dt * m1;
     }
   }
   return out;
+}
+
+// 止まっているところは強く、速いところは軽くなめらかにする(前後を見るので遅れない)
+function smoothSeries(fx, fy, n) {
+  const sp = new Float64Array(n);
+  for (let k = 0; k < n; k++) {
+    const a = Math.max(0, k - 1);
+    const b = Math.min(n - 1, k + 1);
+    sp[k] = Math.hypot(fx[b] - fx[a], fy[b] - fy[a]) / Math.max(1, b - a);
+  }
+  const ox = new Float64Array(n);
+  const oy = new Float64Array(n);
+  for (let k = 0; k < n; k++) {
+    let m = sp[k];
+    if (k > 0 && sp[k - 1] > m) m = sp[k - 1];
+    if (k < n - 1 && sp[k + 1] > m) m = sp[k + 1];
+    const w = Math.max(0, Math.min(1, (m - SPEED_SLOW) / (SPEED_FAST - SPEED_SLOW)));
+    const s1x = smoothAt(fx, k, SMOOTH_SLOW.half, SMOOTH_SLOW.order, n);
+    const s1y = smoothAt(fy, k, SMOOTH_SLOW.half, SMOOTH_SLOW.order, n);
+    const s2x = smoothAt(fx, k, SMOOTH_FAST.half, SMOOTH_FAST.order, n);
+    const s2y = smoothAt(fy, k, SMOOTH_FAST.half, SMOOTH_FAST.order, n);
+    ox[k] = s1x * (1 - w) + s2x * w;
+    oy[k] = s1y * (1 - w) + s2y * w;
+  }
+  return { x: ox, y: oy };
+}
+
+// raw: コマごとの配列。各コマは null か [{x, y, v}, ...](関節ごと)
+// aspect: 動画の 横/縦。横と縦で長さをそろえて計算するために使う。
+// 戻り値: { list: コマごとの [{x, y, r}, ...], stats }。r は 1=実測、LOW_CONF_ALPHA=補った点
+function fixSeries(raw, aspect) {
+  const n = raw.length;
+  const first = raw.find((f) => f);
+  if (!first) return null;
+  const L = Math.min(first.length, NUM_JOINTS);
+
+  const X = [];
+  const Y = [];
+  const has = [];
+  const okVis = [];
+  const weak = [];
+  for (let i = 0; i < L; i++) {
+    const xs = new Float64Array(n);
+    const ys = new Float64Array(n);
+    const h = new Array(n).fill(false);
+    const o = new Array(n).fill(false);
+    let have = 0;
+    let good = 0;
+    for (let k = 0; k < n; k++) {
+      const f = raw[k];
+      if (!f || !f[i]) continue;
+      xs[k] = f[i].x * aspect;
+      ys[k] = f[i].y;
+      h[k] = true;
+      have++;
+      const v = f[i].v == null ? 1 : f[i].v;
+      if (v >= VIS_MIN) { o[k] = true; good++; }
+    }
+    // ほとんどのコマで自信が低い関節(反対側の耳や足など)は、自信だけで外さない。
+    // 外すと、位置の手がかりがなくなってしまうため。
+    const isWeak = have > 0 && good < 0.25 * have;
+    if (isWeak) for (let k = 0; k < n; k++) o[k] = h[k];
+    X.push(xs); Y.push(ys); has.push(h); okVis.push(o); weak.push(isWeak);
+  }
+
+  // 外す→見直す、をくり返す
+  let valid = okVis.map((a) => a.slice());
+  for (let it = 0; it < MAX_ITER; it++) {
+    const tp = [];
+    for (let i = 0; i < L; i++) tp.push(temporalPass(X[i], Y[i], has[i], valid[i], n));
+    const next = [];
+    for (let i = 0; i < L; i++) next.push(okVis[i].map((v, k) => v && !tp[i].bad[k]));
+
+    // 骨が長すぎるコマは、どちらかの点が飛んでいるので、より怪しい方を外す
+    for (const pair of BONES) {
+      const a = pair[0];
+      const b = pair[1];
+      if (a >= L || b >= L) continue;
+      const lens = new Float64Array(n).fill(-1);
+      const arr = [];
+      for (let k = 0; k < n; k++) {
+        if (next[a][k] && next[b][k]) {
+          lens[k] = Math.hypot(X[a][k] - X[b][k], Y[a][k] - Y[b][k]);
+          arr.push(lens[k]);
+        }
+      }
+      if (arr.length < 8) continue;
+      const limit = percentile(arr, BONE_PCT) * BONE_FACTOR;
+      for (let k = 0; k < n; k++) {
+        if (lens[k] > limit) {
+          const ra = tp[a].hasPred[k] ? tp[a].res[k] / tp[a].thr[k] : 0;
+          const rb = tp[b].hasPred[k] ? tp[b].res[k] / tp[b].thr[k] : 0;
+          if (ra > rb) next[a][k] = false;
+          else next[b][k] = false;
+        }
+      }
+    }
+
+    let changed = false;
+    for (let i = 0; i < L && !changed; i++) {
+      for (let k = 0; k < n; k++) {
+        if (next[i][k] !== valid[i][k]) { changed = true; break; }
+      }
+    }
+    valid = next;
+    if (!changed) break;
+  }
+
+  // 埋める → なめらかにする
+  const out = Array.from({ length: n }, () => new Array(L));
+  let fixedCount = 0;
+  let totalCount = 0;
+  for (let i = 0; i < L; i++) {
+    const fx = fillAxis(X[i], valid[i], n);
+    const fy = fillAxis(Y[i], valid[i], n);
+    const sm = smoothSeries(fx, fy, n);
+    for (let k = 0; k < n; k++) {
+      out[k][i] = {
+        x: sm.x[k] / aspect,
+        y: sm.y[k],
+        r: (!weak[i] && valid[i][k]) ? 1 : LOW_CONF_ALPHA,
+      };
+      if (!weak[i] && has[i][k]) {
+        totalCount++;
+        if (!valid[i][k]) fixedCount++;
+      }
+    }
+  }
+  return { list: out, stats: { fixed: fixedCount, total: totalCount } };
+}
+
+// 頭の中心(鼻・両目・両耳の平均)を、33番目の点として足す
+function addHead(list) {
+  for (const f of list) {
+    if (!f) continue;
+    let sx = 0, sy = 0, sr = 0, c = 0;
+    for (const i of FACE_IDX) {
+      const p = f[i];
+      if (!p) continue;
+      sx += p.x; sy += p.y; sr += (p.r == null ? 1 : p.r);
+      c++;
+    }
+    if (c > 0) f[HEAD_IDX] = { x: sx / c, y: sy / c, r: sr / c };
+  }
+}
+
+// 胴の長さ(肩の真ん中から腰の真ん中まで)。画面の高さを1とした値。頭の大きさと、ズレの%の基準にする。
+function trunkLength(list, aspect) {
+  const arr = [];
+  for (const f of list) {
+    if (!f) continue;
+    const a = f[11], b = f[12], c = f[23], d = f[24];
+    if (!a || !b || !c || !d) continue;
+    const sx = ((a.x + b.x) / 2) * aspect;
+    const sy = (a.y + b.y) / 2;
+    const hx = ((c.x + d.x) / 2) * aspect;
+    const hy = (c.y + d.y) / 2;
+    arr.push(Math.hypot(sx - hx, sy - hy));
+  }
+  if (arr.length === 0) return 0.25;
+  return Math.max(0.05, percentile(arr, 0.9));
+}
+
+// アドレスの頭の位置。はじめの数コマの真ん中の値。
+function defaultBase(list, count) {
+  const xs = [];
+  const ys = [];
+  for (let k = 0; k < Math.min(count, list.length); k++) {
+    const f = list[k];
+    if (!f || !f[HEAD_IDX]) continue;
+    xs.push(f[HEAD_IDX].x);
+    ys.push(f[HEAD_IDX].y);
+  }
+  if (xs.length === 0) return null;
+  return { x: median(xs), y: median(ys) };
+}
+
+// 頭のズレ(胴の長さを100としたときの%)。dx: 右が+、dy: 下が+
+function headOffset(head, base, aspect, trunk) {
+  return {
+    dx: ((head.x - base.x) * aspect / trunk) * 100,
+    dy: ((head.y - base.y) / trunk) * 100,
+  };
+}
+
+// 動画全体で、頭が一番ズレたところ
+function headStats(list, base, aspect, trunk) {
+  let dxMax = 0, kx = -1, dyMax = 0, ky = -1;
+  for (let k = 0; k < list.length; k++) {
+    const f = list[k];
+    if (!f || !f[HEAD_IDX]) continue;
+    const o = headOffset(f[HEAD_IDX], base, aspect, trunk);
+    if (Math.abs(o.dx) > Math.abs(dxMax)) { dxMax = o.dx; kx = k; }
+    if (Math.abs(o.dy) > Math.abs(dyMax)) { dyMax = o.dy; ky = k; }
+  }
+  return { dxMax, kx, dyMax, ky };
 }
 
 // list: コマごとの骨格。t: 動画の時間(秒)。コマの間は線形に混ぜる。
@@ -220,16 +544,20 @@ function poseAt(list, fps, t) {
   if (!a) return b;
   if (!b) return a;
   const w = Math.max(0, Math.min(1, f - i0));
-  return a.map((p, i) => ({
-    x: p.x + (b[i].x - p.x) * w,
-    y: p.y + (b[i].y - p.y) * w,
-    r: Math.min(p.r == null ? 1 : p.r, b[i].r == null ? 1 : b[i].r),
-  }));
+  return a.map((p, i) => {
+    const q = b[i] || p;
+    return {
+      x: p.x + (q.x - p.x) * w,
+      y: p.y + (q.y - p.y) * w,
+      r: Math.min(p.r == null ? 1 : p.r, q.r == null ? 1 : q.r),
+    };
+  });
 }
 // ==== LOGIC END ====
 
 const $ = (id) => document.getElementById(id);
 const fileInput = $("file");
+const quality = $("quality");
 const video = $("video");
 const canvas = $("overlay");
 const ctx = canvas.getContext("2d");
@@ -237,18 +565,25 @@ const statusEl = $("status");
 const bar = $("bar");
 const stage = $("stage");
 const speedRow = $("speedRow");
+const headPanel = $("headPanel");
+const headNowEl = $("headNow");
+const headMaxEl = $("headMax");
 const useFix = $("useFix");
 
 let landmarker = null;
-let tsCounter = 0;      // 解析に渡す時刻(ミリ秒)。必ず増やし続ける
-let analysis = null;    // 解析が終わったら { fps, count, raw, fixed }
+let tsCounter = 1000;   // 解析に渡す時刻(ミリ秒)。必ず増やし続ける
+let analysis = null;    // 解析が終わったら入る
 let analysisId = 0;     // 新しい動画を選んだら古い解析をやめるための番号
 let readyShown = false;
 let loadTimer = null;
+let lastHeadText = "";
 
 function setStatus(text) { statusEl.textContent = text; }
 function describe(err) { return err && err.message ? err.message : String(err); }
-const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
+function cssVar(name, fallback) {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fallback;
+}
 
 async function loadModel() {
   const timer = setTimeout(() => {
@@ -285,7 +620,7 @@ window.addEventListener("unhandledrejection", (e) => {
   if (!landmarker) setStatus("エラーが出ました: " + describe(e.reason));
 });
 
-function drawPoints(pts) {
+function drawPoints(pts, head) {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (!pts || !PoseLandmarker) return;
   const w = canvas.width;
@@ -293,7 +628,7 @@ function drawPoints(pts) {
   const lw = Math.max(3, w / 220);
 
   ctx.lineWidth = lw;
-  ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--skeleton").trim() || "#ffd23f";
+  ctx.strokeStyle = cssVar("--skeleton", "#ffd23f");
   ctx.lineCap = "round";
   for (const c of PoseLandmarker.POSE_CONNECTIONS) {
     const a = pts[c.start];
@@ -306,21 +641,87 @@ function drawPoints(pts) {
     ctx.stroke();
   }
   ctx.fillStyle = "#ffffff";
-  for (const p of pts) {
+  for (let i = 0; i < Math.min(pts.length, NUM_JOINTS); i++) {
+    const p = pts[i];
     ctx.globalAlpha = p.r == null ? 1 : p.r;
     ctx.beginPath();
     ctx.arc(p.x * w, p.y * h, lw * 0.9, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.globalAlpha = 1;
+
+  // 頭の丸と、アドレスの位置の基準線
+  const hp = pts[HEAD_IDX];
+  if (head && head.base && head.radius && hp) {
+    const color = cssVar("--head", "#35d0ff");
+    const rad = head.radius * h;
+    const bx = head.base.x * w;
+    const by = head.base.y * h;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = Math.max(2, w / 420);
+    ctx.setLineDash([h / 50, h / 70]);
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(bx, 0);
+    ctx.lineTo(bx, h);
+    ctx.stroke();
+    ctx.globalAlpha = 0.6;
+    ctx.beginPath();
+    ctx.arc(bx, by, rad, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = Math.max(3, w / 250);
+    ctx.beginPath();
+    ctx.arc(hp.x * w, hp.y * h, rad, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(hp.x * w, hp.y * h, Math.max(3, w / 200), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function dirText(v, plus, minus) {
+  if (Math.abs(v) < 0.05) return "ほぼ動いていません";
+  return (v > 0 ? plus : minus) + "へ " + Math.abs(v).toFixed(1) + "%";
+}
+
+function currentList() {
+  if (!analysis) return null;
+  return (useFix.checked && analysis.fixedList) ? analysis.fixedList : analysis.raw;
+}
+
+function updateHeadNow(pts) {
+  if (!analysis || !analysis.base) return;
+  const hp = pts && pts[HEAD_IDX];
+  if (!hp) return;
+  const o = headOffset(hp, analysis.base, analysis.aspect, analysis.trunk);
+  const text = "いまの頭の位置: 横 " + dirText(o.dx, "右", "左") + " / 縦 " + dirText(o.dy, "下", "上");
+  if (text !== lastHeadText) {
+    lastHeadText = text;
+    headNowEl.textContent = text;
+  }
+}
+
+function refreshHeadMax() {
+  if (!analysis || !analysis.base) { headMaxEl.textContent = "-"; return; }
+  const list = currentList();
+  const s = headStats(list, analysis.base, analysis.aspect, analysis.trunk);
+  const tx = s.kx >= 0 ? (s.kx / analysis.fps).toFixed(2) + "秒" : "-";
+  const ty = s.ky >= 0 ? (s.ky / analysis.fps).toFixed(2) + "秒" : "-";
+  headMaxEl.textContent =
+    "一番ズレたところ: 横 " + dirText(s.dxMax, "右", "左") + "(" + tx + ") / 縦 " + dirText(s.dyMax, "下", "上") + "(" + ty + ")";
 }
 
 // 解析が終わったあとは、動画の時間に合わせて骨格を重ね続ける
 function renderLoop() {
   requestAnimationFrame(renderLoop);
   if (!analysis) return;
-  const list = (useFix.checked && analysis.fixed) ? analysis.fixed : analysis.raw;
-  drawPoints(poseAt(list, analysis.fps, video.currentTime));
+  const pts = poseAt(currentList(), analysis.fps, video.currentTime);
+  drawPoints(pts, analysis);
+  updateHeadNow(pts);
 }
 
 function seekTo(t) {
@@ -364,9 +765,11 @@ function waitReady() {
 async function startAnalysis() {
   const id = ++analysisId;
   analysis = null;
+  lastHeadText = "";
   video.pause();
   video.controls = false;
   speedRow.hidden = true;
+  headPanel.hidden = true;
 
   const dur = video.duration;
   if (!isFinite(dur) || dur <= 0) {
@@ -376,20 +779,24 @@ async function startAnalysis() {
   }
   await waitReady();
 
-  const fps = Math.min(ANALYZE_FPS_MAX, MAX_FRAMES / dur);
+  const fps = Math.min(Number(quality.value) || 30, MAX_FRAMES / dur);
   const count = Math.max(1, Math.floor(dur * fps));
   const raw = new Array(count).fill(null);
+  const aspect = video.videoWidth / video.videoHeight;
+  const stepMs = Math.max(1, Math.round(1000 / fps));
 
   bar.max = count;
   bar.value = 0;
   bar.hidden = false;
+  const t0 = performance.now();
+  tsCounter += 1000;
 
   for (let k = 0; k < count; k++) {
     if (id !== analysisId) return;
     const t = Math.min(Math.max(0, dur - 0.01), k / fps + 0.0005);
     await seekTo(t);
     if (id !== analysisId) return;
-    tsCounter += 40;
+    tsCounter += stepMs;
     try {
       const res = landmarker.detectForVideo(video, tsCounter);
       const lm = res.landmarks && res.landmarks[0];
@@ -403,9 +810,11 @@ async function startAnalysis() {
       console.error(err);
       raw[k] = null;
     }
-    drawPoints(raw[k]);
+    drawPoints(raw[k], null);
     bar.value = k + 1;
-    setStatus("解析中です。" + (k + 1) + " / " + count + " コマ。このまま少し待ってください。");
+    const elapsed = (performance.now() - t0) / 1000;
+    const eta = Math.round((elapsed / (k + 1)) * (count - k - 1));
+    setStatus("解析中です。" + (k + 1) + " / " + count + " コマ。あと約" + eta + "秒。このまま待ってください。");
   }
 
   if (id !== analysisId) return;
@@ -419,22 +828,41 @@ async function startAnalysis() {
     return;
   }
 
+  setStatus("補正しています。");
+  await new Promise((r) => setTimeout(r, 30));
+
   let fixed = null;
   try {
-    fixed = fixSeries(raw);
+    fixed = fixSeries(raw, aspect);
   } catch (err) {
     console.error(err);
   }
+  const fixedList = fixed ? fixed.list : null;
+  addHead(raw);
+  if (fixedList) addHead(fixedList);
 
-  analysis = { fps, count, raw, fixed };
+  const baseList = fixedList || raw;
+  const trunk = trunkLength(baseList, aspect);
+  const base = defaultBase(baseList, Math.max(1, Math.ceil(fps * 0.5)));
+
+  analysis = {
+    fps, count, raw, fixedList, aspect, trunk, base,
+    radius: HEAD_RADIUS_RATIO * trunk,
+  };
   bar.hidden = true;
   video.controls = true;
   speedRow.hidden = false;
+  headPanel.hidden = false;
+  refreshHeadMax();
   await seekTo(0);
-  setStatus(
-    "解析できました。再生してみてください。" +
-    (missing > 0 ? "(体が見つからなかったコマ: " + missing + " / " + count + ")" : "")
-  );
+
+  let msg = "解析できました。再生してみてください。";
+  if (fixed && fixed.stats.total > 0) {
+    const pct = (fixed.stats.fixed / fixed.stats.total) * 100;
+    msg += "補正で直した点は全体の" + pct.toFixed(1) + "%です。";
+  }
+  if (missing > 0) msg += "(体が見つからなかったコマ: " + missing + " / " + count + ")";
+  setStatus(msg);
 }
 
 function showStage() {
@@ -472,6 +900,7 @@ fileInput.addEventListener("change", () => {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   stage.hidden = true;
   speedRow.hidden = true;
+  headPanel.hidden = true;
   bar.hidden = true;
   if (video.src) URL.revokeObjectURL(video.src);
   video.preload = "auto";
@@ -489,9 +918,27 @@ speedRow.addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-speed]");
   if (!btn) return;
   video.playbackRate = Number(btn.dataset.speed);
-  for (const b of speedRow.querySelectorAll("button")) {
+  for (const b of speedRow.querySelectorAll("button[data-speed]")) {
     b.setAttribute("aria-pressed", String(b === btn));
   }
+});
+
+useFix.addEventListener("change", refreshHeadMax);
+
+$("redo").addEventListener("click", () => {
+  if (!landmarker || !readyShown) return;
+  startAnalysis();
+});
+
+$("setBase").addEventListener("click", () => {
+  if (!analysis) return;
+  const list = analysis.fixedList || analysis.raw;
+  const pts = poseAt(list, analysis.fps, video.currentTime);
+  const hp = pts && pts[HEAD_IDX];
+  if (!hp) return;
+  analysis.base = { x: hp.x, y: hp.y };
+  lastHeadText = "";
+  refreshHeadMax();
 });
 
 renderLoop();
