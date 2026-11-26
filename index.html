@@ -91,7 +91,7 @@ let PoseLandmarker = null;
 let FilesetResolver = null;
 
 const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
-const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 
 const $ = (id) => document.getElementById(id);
 const fileInput = $("file");
@@ -147,10 +147,74 @@ window.addEventListener("unhandledrejection", (e) => {
   if (!landmarker) setStatus("エラーが出ました: " + describe(e.reason));
 });
 
-function drawPose(result) {
+// ---- なめらか処理(One Euro Filter) ----
+// 止まっている部分の小さな震えは強く消し、速く動く部分は遅れずについていく。
+const SMOOTH_MIN_CUTOFF = 1.0; // 小さいほど、止まっているときの震えがよく消える
+const SMOOTH_BETA = 5.0;       // 大きいほど、速い動きに遅れずついていく
+const SMOOTH_D_CUTOFF = 1.0;
+
+class LowPass {
+  constructor() { this.y = null; }
+  filter(x, alpha) {
+    this.y = this.y === null ? x : alpha * x + (1 - alpha) * this.y;
+    return this.y;
+  }
+}
+
+function alphaOf(cutoff, dt) {
+  const tau = 1 / (2 * Math.PI * cutoff);
+  return 1 / (1 + tau / dt);
+}
+
+class OneEuro {
+  constructor(minCutoff, beta, dCutoff) {
+    this.minCutoff = minCutoff;
+    this.beta = beta;
+    this.dCutoff = dCutoff;
+    this.x = new LowPass();
+    this.dx = new LowPass();
+    this.prev = null;
+  }
+  filter(value, dt) {
+    const dValue = this.prev === null ? 0 : (value - this.prev) / dt;
+    this.prev = value;
+    const edx = this.dx.filter(dValue, alphaOf(this.dCutoff, dt));
+    const cutoff = this.minCutoff + this.beta * Math.abs(edx);
+    return this.x.filter(value, alphaOf(cutoff, dt));
+  }
+}
+
+class PoseSmoother {
+  constructor() { this.reset(); }
+  reset() { this.filters = null; this.lastT = null; this.lastOut = null; }
+  apply(raw, t) {
+    let dt = 1 / 30;
+    if (this.filters && this.lastT !== null) {
+      dt = t - this.lastT;
+      if (dt === 0 && this.lastOut) return this.lastOut; // 同じコマ
+      if (dt < 0 || dt > 0.5) { this.filters = null; dt = 1 / 30; } // シークしたらやり直し
+    }
+    dt = Math.max(dt, 1 / 120);
+    if (!this.filters || this.filters.length !== raw.length) {
+      this.filters = raw.map(() => [
+        new OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA, SMOOTH_D_CUTOFF),
+        new OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA, SMOOTH_D_CUTOFF),
+      ]);
+    }
+    this.lastT = t;
+    this.lastOut = raw.map((p, i) => ({
+      x: this.filters[i][0].filter(p.x, dt),
+      y: this.filters[i][1].filter(p.y, dt),
+    }));
+    return this.lastOut;
+  }
+}
+
+const smoother = new PoseSmoother();
+
+function drawPose(pts) {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  if (!result || !result.landmarks || !result.landmarks[0]) return;
-  const pts = result.landmarks[0];
+  if (!pts) return;
   const w = canvas.width, h = canvas.height;
   const lw = Math.max(3, w / 220);
 
@@ -176,8 +240,10 @@ function drawPose(result) {
 function detectOnce() {
   if (!landmarker || video.readyState < 2) return;
   const result = landmarker.detectForVideo(video, performance.now());
-  lastResult = result;
-  drawPose(result);
+  const raw = result.landmarks && result.landmarks[0];
+  const pts = raw ? smoother.apply(raw, video.currentTime) : null;
+  lastResult = pts;
+  drawPose(pts);
 }
 
 function loop() {
@@ -237,6 +303,7 @@ fileInput.addEventListener("change", () => {
     return;
   }
   stopLoop();
+  smoother.reset();
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (video.src) URL.revokeObjectURL(video.src);
   readyShown = false;
