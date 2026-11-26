@@ -131,11 +131,13 @@ const VIS_MIN = 0.35;          // この自信度より低い点は「見失っ�
 const LOW_CONF_ALPHA = 0.4;    // 補間した点の線の濃さ
 
 // 飛んだ点を見つける設定(長さは、画面の高さを1としたもの)
-const FIT_HALF = 3;            // 前後3コマを使って、そのコマの位置を予測する
+const FIT_NEAR = 3;            // 前と後ろの確かなコマを3つずつ使って、そのコマの位置を予測する
+const FIT_REACH = 8;           // 予測に使うコマは、最大8コマ先まで探す
 const OUT_K = 4;               // ふだんのブレの何倍ズレたら外れとするか
 const OUT_MIN_DEV = 0.012;     // 画面の高さの1.2%未満のズレは外れとしない
 const OUT_SPEED_TOL = 0.35;    // 速い動きのときは、1コマの移動量の35%まで余分に許す
-const MAX_ITER = 5;            // 外す→見直す、を最大5回くり返す
+const MAX_ITER = 8;            // 外す作業を最大8回くり返す(外す一方で、戻さない)
+const REINSTATE_ITER = 3;      // そのあと、外しすぎたコマを戻す確認を最大3回行う
 
 // 骨の長さの上限(画面の中で見える長さは、本当の長さより長くならない)
 const BONE_PCT = 0.9;
@@ -237,22 +239,29 @@ function det3(m) {
   );
 }
 
-// k番目のコマを除いた前後のコマに2次の曲線を当てはめて、k番目の位置を予測する。
+// k番目のコマの前と後ろから、確かなコマを3つずつ(最大 REACH コマ先まで)選び、
+// 2次の曲線を当てはめて、k番目の位置を予測する。
 // 山や谷(トップの切り返し)も曲線で表せるので、本物の動きは外れにならない。
+// 数コマ続けて飛んでいても、その外側の確かなコマから予測できる。
 function predictAt(xs, ys, valid, k, n) {
   let s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0;
   let tx0 = 0, tx1 = 0, tx2 = 0, ty0 = 0, ty1 = 0, ty2 = 0;
   let before = 0, after = 0;
-  const lo = Math.max(0, k - FIT_HALF);
-  const hi = Math.min(n - 1, k + FIT_HALF);
-  for (let j = lo; j <= hi; j++) {
-    if (j === k || !valid[j]) continue;
+  let farBefore = 0, farAfter = 0;
+  const add = (j) => {
     const t = j - k;
     const t2 = t * t;
     s0 += 1; s1 += t; s2 += t2; s3 += t2 * t; s4 += t2 * t2;
     tx0 += xs[j]; tx1 += t * xs[j]; tx2 += t2 * xs[j];
     ty0 += ys[j]; ty1 += t * ys[j]; ty2 += t2 * ys[j];
-    if (t < 0) before++; else after++;
+  };
+  for (let j = k - 1; j >= Math.max(0, k - FIT_REACH) && before < FIT_NEAR; j--) {
+    if (!valid[j]) continue;
+    add(j); before++; farBefore = k - j;
+  }
+  for (let j = k + 1; j <= Math.min(n - 1, k + FIT_REACH) && after < FIT_NEAR; j++) {
+    if (!valid[j]) continue;
+    add(j); after++; farAfter = j - k;
   }
   if (before < 2 || after < 2) return null;
   const M = [[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]];
@@ -264,13 +273,15 @@ function predictAt(xs, ys, valid, k, n) {
   });
   const sx = solve([tx0, tx1, tx2]);
   const sy = solve([ty0, ty1, ty2]);
-  return { x: sx.a, y: sy.a, speed: Math.hypot(sx.b, sy.b) };
+  return { x: sx.a, y: sy.a, speed: Math.hypot(sx.b, sy.b), span: farBefore + farAfter };
 }
 
-// 1つの関節について、各コマが予測からどれだけズレているかを調べる
-function temporalPass(xs, ys, has, valid, n) {
+// 1つの関節について、各コマが予測からどれだけズレているかを調べる。
+// sigmaFixed があればそれを「ふだんのブレ」として使い、なければ全体の真ん中の値から求める。
+function temporalPass(xs, ys, has, valid, n, sigmaFixed) {
   const res = new Float64Array(n);
   const spd = new Float64Array(n);
+  const span = new Float64Array(n);
   const hasPred = new Array(n).fill(false);
   const all = [];
   for (let k = 0; k < n; k++) {
@@ -279,18 +290,21 @@ function temporalPass(xs, ys, has, valid, n) {
     if (!p) continue;
     res[k] = Math.hypot(xs[k] - p.x, ys[k] - p.y);
     spd[k] = p.speed;
+    span[k] = p.span;
     hasPred[k] = true;
     all.push(res[k]);
   }
-  const sigma = median(all);
+  const sigma = sigmaFixed == null ? median(all) : sigmaFixed;
   const thr = new Float64Array(n);
   const bad = new Array(n).fill(false);
   for (let k = 0; k < n; k++) {
     if (!hasPred[k]) continue;
-    thr[k] = Math.max(OUT_MIN_DEV, OUT_K * sigma) + OUT_SPEED_TOL * spd[k];
+    // 予測に使った確かなコマが遠いほど、予測は当たりにくいので、ズレを多めに許す
+    const far = Math.max(1, span[k] / (2 * FIT_NEAR));
+    thr[k] = Math.max(OUT_MIN_DEV, OUT_K * sigma) + OUT_SPEED_TOL * spd[k] * far;
     bad[k] = res[k] > thr[k];
   }
-  return { res, thr, bad, hasPred };
+  return { res, thr, bad, hasPred, sigma };
 }
 
 // 外れたコマを、前後の確かなコマからなめらかな曲線でつないで埋める
@@ -399,13 +413,19 @@ function fixSeries(raw, aspect) {
     X.push(xs); Y.push(ys); has.push(h); okVis.push(o); weak.push(isWeak);
   }
 
-  // 外す→見直す、をくり返す
+  // 怪しいコマを外していく(外す一方)。外した結果、次の回で別のコマが怪しく見えることがある。
   let valid = okVis.map((a) => a.slice());
+  const sigma = new Array(L).fill(null);
+  const locked = Array.from({ length: L }, () => new Array(n).fill(false)); // 骨の長さで外した点は、戻さない
   for (let it = 0; it < MAX_ITER; it++) {
     const tp = [];
-    for (let i = 0; i < L; i++) tp.push(temporalPass(X[i], Y[i], has[i], valid[i], n));
+    for (let i = 0; i < L; i++) {
+      const t = temporalPass(X[i], Y[i], has[i], valid[i], n, sigma[i]);
+      if (sigma[i] === null) sigma[i] = t.sigma;
+      tp.push(t);
+    }
     const next = [];
-    for (let i = 0; i < L; i++) next.push(okVis[i].map((v, k) => v && !tp[i].bad[k]));
+    for (let i = 0; i < L; i++) next.push(valid[i].map((v, k) => v && !tp[i].bad[k]));
 
     // 骨が長すぎるコマは、どちらかの点が飛んでいるので、より怪しい方を外す
     for (const pair of BONES) {
@@ -426,8 +446,9 @@ function fixSeries(raw, aspect) {
         if (lens[k] > limit) {
           const ra = tp[a].hasPred[k] ? tp[a].res[k] / tp[a].thr[k] : 0;
           const rb = tp[b].hasPred[k] ? tp[b].res[k] / tp[b].thr[k] : 0;
-          if (ra > rb) next[a][k] = false;
-          else next[b][k] = false;
+          const j = ra > rb ? a : b;
+          next[j][k] = false;
+          locked[j][k] = true;
         }
       }
     }
@@ -439,6 +460,22 @@ function fixSeries(raw, aspect) {
       }
     }
     valid = next;
+    if (!changed) break;
+  }
+
+  // 外しすぎたコマを戻す。数コマ続けて飛んでいると、その両隣の正しいコマまで一度は外れてしまうため、
+  // 残った確かなコマから予測し直して、合っているものだけ戻す。
+  for (let rep = 0; rep < REINSTATE_ITER; rep++) {
+    let changed = false;
+    for (let i = 0; i < L; i++) {
+      const t = temporalPass(X[i], Y[i], has[i], valid[i], n, sigma[i]);
+      for (let k = 0; k < n; k++) {
+        if (okVis[i][k] && !valid[i][k] && !locked[i][k] && t.hasPred[k] && !t.bad[k]) {
+          valid[i][k] = true;
+          changed = true;
+        }
+      }
+    }
     if (!changed) break;
   }
 
