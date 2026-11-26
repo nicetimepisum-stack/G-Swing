@@ -77,6 +77,7 @@
   th, td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
   thead th, tr:first-child th { color: var(--muted); font-weight: 600; }
   .note { font-size: 0.85rem; color: var(--muted); }
+  details summary { cursor: pointer; padding: 6px 0; font-weight: 600; }
   button:focus-visible, select:focus-visible, .pick:focus-within, .toggle:focus-within { outline: 3px solid var(--accent); outline-offset: 2px; }
 </style>
 </head>
@@ -128,6 +129,8 @@
       <label class="chk"><input type="checkbox" id="showBall" checked> 弾道</label>
       <label class="chk"><input type="checkbox" id="showTable" checked> 数字の表</label>
     </div>
+    <label class="chk"><input type="checkbox" id="showNums" checked> 止めたコマの数字</label>
+    <p class="note">頭の点: <span style="color:#35d0ff">●</span> アドレス　<span style="color:#7dff6a">●</span> ハーフ　<span style="color:#ffb020">●</span> トップ　<span style="color:#ff4f8b">●</span> インパクト。止めたコマの背骨の線は、アドレスより体が起きていれば赤、沈んでいれば青で、点線がアドレスの向きです。</p>
     <button type="button" id="redoBall">弾道を探し直す</button>
   </div>
 
@@ -135,12 +138,13 @@
     <strong>5つの場面</strong>
     <div class="row" id="phaseBtns"></div>
     <button type="button" id="setPhase">いまのコマを、選んだ場面にする</button>
-    <div id="tables">
+    <details id="tables">
+      <summary>数字の表を開く</summary>
       <p class="note">場面ごとの数字</p>
       <div class="tablewrap"><table id="phaseTable"></table></div>
       <p class="note">区間での変化(あとの場面 − 前の場面)</p>
       <div class="tablewrap"><table id="segTable"></table></div>
-    </div>
+    </details>
     <p class="note">場面は手の動きから自動で見つけた目安です。ずれていたら、場面のボタンを押してから、動画をちょうどいいコマで止めて「いまのコマを、選んだ場面にする」を押してください。そのあと「弾道を探し直す」を押すと、インパクトを直した位置から探し直せます。</p>
     <p class="note">前傾・肩の回転・膝は、3Dの推定による目安です。肩の回転はアドレスからの角度で、バックスイングで回る向きが+、ターゲット側に開くと−です。膝は0°がまっすぐで、数字が大きいほど曲がっています。頭のズレは、胴(肩から腰まで)の長さを100%とした数字で、画面から見た右・左・上・下です。</p>
     <p class="note">弾道は、ボールが空に映っているときだけ、コマの間の明るい動きから探す実験機能です。ボールがすぐ画面の外に出ると、短い線になるか、見つかりません。</p>
@@ -930,6 +934,7 @@ const showSkeleton = $("showSkeleton");
 const showHead = $("showHead");
 const showBall = $("showBall");
 const showTable = $("showTable");
+const showNums = $("showNums");
 const phasePanel = $("phasePanel");
 const phaseBtns = $("phaseBtns");
 const phaseTable = $("phaseTable");
@@ -1012,12 +1017,16 @@ function grabBall() {
   return g;
 }
 
+// 見やすさのため、肩・背骨・腰・腕・脚だけを細く描く(顔・指・足先は描かない)
+const BODY_LINES = [[11, 12], [11, 23], [12, 24], [23, 24], [11, 13], [13, 15], [12, 14], [14, 16], [23, 25], [25, 27], [24, 26], [26, 28]];
+const BODY_DOTS = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
+
 function drawSkeleton(pts, w, h, lw) {
-  ctx.lineWidth = lw;
+  ctx.lineWidth = Math.max(2, lw * 0.7);
   ctx.strokeStyle = cssVar("--skeleton", "#ffd23f");
-  for (const c of PoseLandmarker.POSE_CONNECTIONS) {
-    const a = pts[c.start];
-    const b = pts[c.end];
+  for (const c of BODY_LINES) {
+    const a = pts[c[0]];
+    const b = pts[c[1]];
     if (!a || !b) continue;
     ctx.globalAlpha = Math.min(a.r == null ? 1 : a.r, b.r == null ? 1 : b.r);
     ctx.beginPath();
@@ -1026,24 +1035,20 @@ function drawSkeleton(pts, w, h, lw) {
     ctx.stroke();
   }
   ctx.fillStyle = "#ffffff";
-  for (let i = 0; i < Math.min(pts.length, NUM_JOINTS); i++) {
+  for (const i of BODY_DOTS) {
     const p = pts[i];
+    if (!p) continue;
     ctx.globalAlpha = p.r == null ? 1 : p.r;
     ctx.beginPath();
-    ctx.arc(p.x * w, p.y * h, lw * 0.9, 0, Math.PI * 2);
+    ctx.arc(p.x * w, p.y * h, lw * 0.6, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.globalAlpha = 1;
 }
 
-// アドレス・ハーフ・トップ・インパクトの頭を、色分けした丸で残す(連続写真のように)
+// アドレス・ハーフ・トップ・インパクトの頭の中心を、色分けした大きめの点で残す(連続写真のように)
 function drawPhaseHeads(a, w, h) {
   const list = a.fixedList || a.raw;
-  const rad = a.radius * h;
-  const font = Math.max(12, Math.round(w / 30));
-  ctx.font = "bold " + font + "px -apple-system, sans-serif";
-  ctx.textAlign = "center";
-
   const f0 = list[a.phases.address];
   const hp0 = f0 && f0[HEAD_IDX];
   if (hp0) {
@@ -1058,28 +1063,94 @@ function drawPhaseHeads(a, w, h) {
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
   }
-  PHASES.filter((p) => p.head).forEach((p, idx) => {
+  const r = Math.max(7, w / 60);
+  for (const p of PHASES) {
+    if (!p.head) continue;
     const f = list[a.phases[p.key]];
     const hp = f && f[HEAD_IDX];
-    if (!hp) return;
-    const cx = hp.x * w;
-    const cy = hp.y * h;
-    ctx.strokeStyle = p.color;
+    if (!hp) continue;
     ctx.fillStyle = p.color;
-    ctx.lineWidth = Math.max(3, w / 250);
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = Math.max(2, w / 300);
     ctx.beginPath();
-    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(cx, cy, Math.max(3, w / 200), 0, Math.PI * 2);
+    ctx.arc(hp.x * w, hp.y * h, r, 0, Math.PI * 2);
     ctx.fill();
-    // 文字は、丸の上と下に交互に置く
-    const ty = idx % 2 === 0 ? cy - rad - 6 : cy + rad + font;
-    ctx.lineWidth = 4;
-    ctx.strokeStyle = "rgba(0,0,0,0.65)";
-    ctx.strokeText(p.label, cx, ty);
-    ctx.fillText(p.label, cx, ty);
-  });
+    ctx.stroke();
+  }
+}
+
+// 止めたコマで、前傾と頭のズレを大きく出す。アドレスより体が起きていれば赤、沈んでいれば青。
+const COLOR_UP = "#ff3b3b";
+const COLOR_DOWN = "#3b8bff";
+
+function drawNumbers(pts, a, t, w, h) {
+  if (!pts || !pts[11] || !pts[12] || !pts[23] || !pts[24]) return;
+  const list = a.fixedList || a.raw;
+  const k = Math.max(0, Math.min(a.count - 1, Math.round(t * a.fps)));
+  const m = bodyMetrics(worldAt(a.wl, k, 2));
+  const addr = a.metrics.address;
+  let color = "#ffffff";
+  let note = "";
+  if (m && addr) {
+    const d = m.bend - addr.bend;
+    if (d <= -1) { color = COLOR_UP; note = "アドレスより " + Math.abs(d).toFixed(0) + "° 起きている"; }
+    else if (d >= 1) { color = COLOR_DOWN; note = "アドレスより " + d.toFixed(0) + "° 沈んでいる"; }
+    else { note = "アドレスとほぼ同じ"; }
+  }
+
+  // 背骨の線: いまの腰の中心から肩の中心へ(少しのばす)。点線は、アドレスの背骨の向き。
+  const sx = ((pts[11].x + pts[12].x) / 2) * w;
+  const sy = ((pts[11].y + pts[12].y) / 2) * h;
+  const hx = ((pts[23].x + pts[24].x) / 2) * w;
+  const hy = ((pts[23].y + pts[24].y) / 2) * h;
+  const len = Math.hypot(sx - hx, sy - hy);
+  const fa = list[a.phases.address];
+  ctx.save();
+  ctx.lineCap = "round";
+  if (fa && fa[11] && fa[12] && fa[23] && fa[24]) {
+    const ax = (((fa[11].x + fa[12].x) / 2) - ((fa[23].x + fa[24].x) / 2)) * w;
+    const ay = (((fa[11].y + fa[12].y) / 2) - ((fa[23].y + fa[24].y) / 2)) * h;
+    const al = Math.hypot(ax, ay) || 1;
+    ctx.strokeStyle = "rgba(255,255,255,0.85)";
+    ctx.lineWidth = Math.max(2, w / 360);
+    ctx.setLineDash([h / 60, h / 80]);
+    ctx.beginPath();
+    ctx.moveTo(hx, hy);
+    ctx.lineTo(hx + (ax / al) * len * 1.25, hy + (ay / al) * len * 1.25);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(4, w / 110);
+  ctx.beginPath();
+  ctx.moveTo(hx, hy);
+  ctx.lineTo(hx + (sx - hx) * 1.25, hy + (sy - hy) * 1.25);
+  ctx.stroke();
+
+  // 文字
+  const fs = Math.max(16, Math.round(w / 14));
+  const put = (text, size, col, y) => {
+    ctx.font = "bold " + size + "px -apple-system, sans-serif";
+    ctx.textAlign = "left";
+    ctx.lineWidth = Math.max(4, size / 5);
+    ctx.strokeStyle = "rgba(0,0,0,0.7)";
+    ctx.strokeText(text, w * 0.04, y);
+    ctx.fillStyle = col;
+    ctx.fillText(text, w * 0.04, y);
+  };
+  let y = fs * 1.2;
+  if (m) {
+    put("前傾 " + m.bend.toFixed(0) + "°", fs, color, y);
+    y += fs * 0.7;
+    if (note) { put(note, Math.round(fs * 0.5), color, y); y += fs * 0.7; }
+  }
+  const hd = pts[HEAD_IDX];
+  const bh = fa && fa[HEAD_IDX];
+  if (hd && bh) {
+    const o = headOffset(hd, bh, a.aspect, a.trunk);
+    put("頭 " + shortDir(o.dx, "右", "左") + "  " + shortDir(o.dy, "下", "上"), Math.round(fs * 0.5), "#ffffff", y);
+  }
+  ctx.restore();
 }
 
 // ボールの弾道(赤い線)。時間とともに伸びる。
@@ -1117,6 +1188,7 @@ function drawFrame(pts, a, t) {
   if (showSkeleton.checked && pts) drawSkeleton(pts, w, h, Math.max(3, w / 220));
   if (a && showHead.checked) drawPhaseHeads(a, w, h);
   if (a && showBall.checked) drawBall(a, t, w, h);
+  if (a && showNums.checked && video.paused) drawNumbers(pts, a, t, w, h);
   ctx.globalAlpha = 1;
 }
 
@@ -1541,7 +1613,7 @@ segBtns.addEventListener("click", (e) => {
 
 segLoop.addEventListener("change", () => { if (!seg) video.loop = segLoop.checked; });
 
-for (const el of [showSkeleton, showHead, showBall]) {
+for (const el of [showSkeleton, showHead, showBall, showNums]) {
   el.addEventListener("change", () => { if (analysis) drawFrame(poseAt(analysis.fixedList || analysis.raw, analysis.fps, video.currentTime), analysis, video.currentTime); });
 }
 showTable.addEventListener("change", () => { $("tables").hidden = !showTable.checked; });
